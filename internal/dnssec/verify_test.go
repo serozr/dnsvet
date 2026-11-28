@@ -52,8 +52,12 @@ func TestVerifyRRsetAcceptsValidEd25519Signature(t *testing.T) {
 	at := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 	rrset, signature, key := signedTestRRset(t, at)
 
-	if err := VerifyRRset(rrset, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, at); err != nil {
+	validSig, err := VerifyRRset(rrset, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, at)
+	if err != nil {
 		t.Fatalf("VerifyRRset() error = %v", err)
+	}
+	if validSig != signature {
+		t.Fatalf("VerifyRRset() returned sig = %v, want %v", validSig, signature)
 	}
 }
 
@@ -62,7 +66,7 @@ func TestVerifyRRsetRejectsTamperedRecord(t *testing.T) {
 	rrset, signature, key := signedTestRRset(t, at)
 	rrset.Records[0].(*dns.A).A = []byte{192, 0, 2, 11}
 
-	err := VerifyRRset(rrset, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, at)
+	_, err := VerifyRRset(rrset, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, at)
 	if !errors.Is(err, ErrNoValidSignature) {
 		t.Fatalf("error = %v, want ErrNoValidSignature", err)
 	}
@@ -73,7 +77,7 @@ func TestVerifyRRsetRejectsExpiredSignature(t *testing.T) {
 	rrset, signature, key := signedTestRRset(t, at)
 	future := at.Add(2 * time.Hour)
 
-	err := VerifyRRset(rrset, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, future)
+	_, err := VerifyRRset(rrset, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, future)
 	if !errors.Is(err, ErrSignatureNotValidAtTime) {
 		t.Fatalf("error = %v, want ErrSignatureNotValidAtTime", err)
 	}
@@ -83,10 +87,10 @@ func TestVerifyRRsetRejectsMissingSignatureAndKey(t *testing.T) {
 	at := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 	rrset, signature, key := signedTestRRset(t, at)
 
-	if err := VerifyRRset(rrset, nil, []*dns.DNSKEY{key}, at); !errors.Is(err, ErrNoSignatures) {
+	if _, err := VerifyRRset(rrset, nil, []*dns.DNSKEY{key}, at); !errors.Is(err, ErrNoSignatures) {
 		t.Fatalf("missing signature error = %v", err)
 	}
-	if err := VerifyRRset(rrset, []*dns.RRSIG{signature}, nil, at); !errors.Is(err, ErrNoMatchingKey) {
+	if _, err := VerifyRRset(rrset, []*dns.RRSIG{signature}, nil, at); !errors.Is(err, ErrNoMatchingKey) {
 		t.Fatalf("missing key error = %v", err)
 	}
 }
@@ -99,7 +103,7 @@ func TestVerifyRRsetRejectsMismatchedRRsetRecord(t *testing.T) {
 		A:   []byte{192, 0, 2, 12},
 	})
 
-	if err := VerifyRRset(rrset, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, at); err == nil {
+	if _, err := VerifyRRset(rrset, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, at); err == nil {
 		t.Fatal("VerifyRRset() error = nil, want RRset structure error")
 	}
 }
@@ -115,7 +119,7 @@ func TestVerifyRRsetRejectsInvalidMetadata(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			malformed := rrset
 			mutate(&malformed)
-			if err := VerifyRRset(malformed, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, at); err == nil {
+			if _, err := VerifyRRset(malformed, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, at); err == nil {
 				t.Fatal("VerifyRRset() error = nil, want metadata error")
 			}
 		})
@@ -124,7 +128,7 @@ func TestVerifyRRsetRejectsInvalidMetadata(t *testing.T) {
 
 func TestVerifyRRsetRequiresExplicitTime(t *testing.T) {
 	rrset, signature, key := signedTestRRset(t, time.Now().UTC())
-	if err := VerifyRRset(rrset, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, time.Time{}); err == nil {
+	if _, err := VerifyRRset(rrset, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, time.Time{}); err == nil {
 		t.Fatal("VerifyRRset() error = nil, want explicit-time error")
 	}
 }
@@ -134,7 +138,7 @@ func TestVerifyRRsetIgnoresNonProtocolThreeSigningKey(t *testing.T) {
 	invalidKey := *key
 	invalidKey.Protocol = 2
 
-	if err := VerifyRRset(rrset, []*dns.RRSIG{signature}, []*dns.DNSKEY{&invalidKey}, time.Now().UTC()); !errors.Is(err, ErrNoMatchingKey) {
+	if _, err := VerifyRRset(rrset, []*dns.RRSIG{signature}, []*dns.DNSKEY{&invalidKey}, time.Now().UTC()); !errors.Is(err, ErrNoMatchingKey) {
 		t.Fatalf("VerifyRRset() error = %v, want ErrNoMatchingKey", err)
 	}
 }
@@ -146,19 +150,19 @@ func TestVerifyRRsetRejectsExcessiveValidationInput(t *testing.T) {
 	t.Run("records", func(t *testing.T) {
 		oversized := rrset
 		oversized.Records = make([]dns.RR, MaxRRsetRecords+1)
-		if err := VerifyRRset(oversized, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, at); err == nil {
+		if _, err := VerifyRRset(oversized, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, at); err == nil {
 			t.Fatal("VerifyRRset() error = nil, want record limit error")
 		}
 	})
 	t.Run("signatures", func(t *testing.T) {
 		signatures := make([]*dns.RRSIG, MaxRRsetSignatures+1)
-		if err := VerifyRRset(rrset, signatures, []*dns.DNSKEY{key}, at); err == nil {
+		if _, err := VerifyRRset(rrset, signatures, []*dns.DNSKEY{key}, at); err == nil {
 			t.Fatal("VerifyRRset() error = nil, want signature limit error")
 		}
 	})
 	t.Run("keys", func(t *testing.T) {
 		keys := make([]*dns.DNSKEY, MaxValidationKeys+1)
-		if err := VerifyRRset(rrset, []*dns.RRSIG{signature}, keys, at); err == nil {
+		if _, err := VerifyRRset(rrset, []*dns.RRSIG{signature}, keys, at); err == nil {
 			t.Fatal("VerifyRRset() error = nil, want key limit error")
 		}
 	})
@@ -169,7 +173,58 @@ func TestVerifyRRsetRejectsDuplicateRecords(t *testing.T) {
 	rrset, signature, key := signedTestRRset(t, at)
 	rrset.Records = append(rrset.Records, dns.Copy(rrset.Records[0]))
 
-	if err := VerifyRRset(rrset, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, at); err == nil {
+	if _, err := VerifyRRset(rrset, []*dns.RRSIG{signature}, []*dns.DNSKEY{key}, at); err == nil {
 		t.Fatal("VerifyRRset() error = nil, want duplicate-record error")
+	}
+}
+
+func TestVerifyRRsetRejectsSignerNotContainingOwner(t *testing.T) {
+	at := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	// Attacker key for attacker.test.
+	attackerKey := &dns.DNSKEY{
+		Hdr:       dns.RR_Header{Name: "attacker.test.", Rrtype: dns.TypeDNSKEY, Class: dns.ClassINET, Ttl: 3600},
+		Flags:     257,
+		Protocol:  3,
+		Algorithm: dns.ED25519,
+	}
+	priv, err := attackerKey.Generate(256)
+	if err != nil {
+		t.Fatalf("DNSKEY.Generate(): %v", err)
+	}
+	signer, ok := priv.(crypto.Signer)
+	if !ok {
+		t.Fatal("key does not implement crypto.Signer")
+	}
+
+	// Suffix-confusion domain: fakeattacker.test. is NOT a subdomain of attacker.test.
+	victimRRset := RRset{
+		Name:  "fakeattacker.test.",
+		Class: dns.ClassINET,
+		Type:  dns.TypeA,
+		Records: []dns.RR{
+			&dns.A{
+				Hdr: dns.RR_Header{Name: "fakeattacker.test.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 3600},
+				A:   []byte{192, 0, 2, 1},
+			},
+		},
+	}
+
+	sig := &dns.RRSIG{
+		Hdr:        dns.RR_Header{Name: "fakeattacker.test.", Rrtype: dns.TypeRRSIG, Class: dns.ClassINET, Ttl: 3600},
+		Algorithm:  dns.ED25519,
+		Expiration: uint32(at.Add(time.Hour).Unix()),
+		Inception:  uint32(at.Add(-time.Hour).Unix()),
+		KeyTag:     attackerKey.KeyTag(),
+		SignerName: "attacker.test.",
+		Labels:     2,
+	}
+	if err := sig.Sign(signer, victimRRset.Records); err != nil {
+		t.Fatalf("sig.Sign(): %v", err)
+	}
+
+	_, err = VerifyRRset(victimRRset, []*dns.RRSIG{sig}, []*dns.DNSKEY{attackerKey}, at)
+	t.Logf("VerifyRRset err = %v", err)
+	if err == nil {
+		t.Fatal("VerifyRRset() allowed attacker.test. to sign fakeattacker.test., want signer containment error")
 	}
 }

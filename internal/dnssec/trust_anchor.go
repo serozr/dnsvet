@@ -102,7 +102,7 @@ func ValidateTrustAnchorDNSKEYSet(
 		return nil, errors.New("none of the configured trust anchors are present in the usable DNSKEY RRset")
 	}
 
-	if err := VerifyRRset(rrset, signatures, presentAnchors, at); err != nil {
+	if _, err := VerifyRRset(rrset, signatures, presentAnchors, at); err != nil {
 		return nil, fmt.Errorf("DNSKEY RRset signature verification failed: %w", err)
 	}
 	return authenticatedKeys, nil

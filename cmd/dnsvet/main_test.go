@@ -715,4 +715,19 @@ func TestRunValidateExitCodes(t *testing.T) {
 	if code != 5 {
 		t.Fatalf("run validate bogus exit code = %d, want 5 (Bogus); stdout: %s, stderr: %s", code, stdout.String(), stderr.String())
 	}
+
+	// Verify that unauthenticated/bogus answers are NOT printed as validated in JSON output
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"validate", "example.test", "--server", pc.LocalAddr().String(), "--timeout", "500ms", "--json"}, &stdout, &stderr)
+	if code != 5 {
+		t.Fatalf("run validate bogus json exit code = %d, want 5", code)
+	}
+	var jsonOut map[string]interface{}
+	if err := json.Unmarshal(stdout.Bytes(), &jsonOut); err != nil {
+		t.Fatalf("unmarshal validate json: %v", err)
+	}
+	if ans, ok := jsonOut["answers"]; ok && ans != nil {
+		t.Fatalf("expected answers to be omitted for unvalidated/bogus response, got %v", ans)
+	}
 }

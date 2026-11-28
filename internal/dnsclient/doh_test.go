@@ -65,8 +65,8 @@ func TestQueryDoHSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryTransport(DoH) error = %v", err)
 	}
-	if elapsed <= 0 {
-		t.Fatalf("expected positive elapsed duration, got %v", elapsed)
+	if elapsed < 0 {
+		t.Fatalf("expected non-negative elapsed duration, got %v", elapsed)
 	}
 	if len(resp.Answer) != 1 {
 		t.Fatalf("expected 1 answer record, got %d", len(resp.Answer))

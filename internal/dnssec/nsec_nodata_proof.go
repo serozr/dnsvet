@@ -110,7 +110,7 @@ func ValidateNSECNoDataProof(
 			return invalid(fmt.Sprintf("RRSIG at index %d is not signed by the supplied zone", i))
 		}
 	}
-	if err := VerifyRRset(rrset, signatures, zoneKeys, at); err != nil {
+	if _, err := VerifyRRset(rrset, signatures, zoneKeys, at); err != nil {
 		return invalid(fmt.Sprintf("NSEC RRset signature validation failed: %v", err))
 	}
 

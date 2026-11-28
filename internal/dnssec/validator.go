@@ -49,6 +49,14 @@ func (v *Validator) ValidateResponseWithKeys(
 	zone = dns.Fqdn(zone)
 	query := dns.Fqdn(qname)
 
+	if !dns.IsSubDomain(zone, query) {
+		return Result{
+			Status: StatusBogus,
+			Reason: fmt.Sprintf("authoritative zone %s does not contain query name %s", zone, query),
+			Zone:   zone,
+		}
+	}
+
 	if msg == nil {
 		return Result{
 			Status: StatusBogus,
@@ -87,85 +95,172 @@ func (v *Validator) validatePositiveResponse(
 	zoneKeys []*dns.DNSKEY,
 	at time.Time,
 ) Result {
+	if !dns.IsSubDomain(zone, query) {
+		return Result{
+			Status: StatusBogus,
+			Reason: fmt.Sprintf("zone %s does not contain query name %s", zone, query),
+			Zone:   zone,
+		}
+	}
+
 	rrsets, err := GroupRRsets(msg.Answer)
 	if err != nil {
 		return Result{Status: StatusBogus, Reason: fmt.Sprintf("grouping answer RRsets failed: %v", err), Zone: zone}
 	}
 
-	// Find target RRset matching query and qtype
-	var targetRRset *RRset
-	for i := range rrsets {
-		rs := &rrsets[i]
-		if strings.EqualFold(rs.Name, query) && rs.Type == qtype {
-			targetRRset = rs
-			break
-		}
-	}
+	var authenticatedRRsets []RRset
+	currName := query
+	const maxCNAMEDepth = 16
+	wildcardUsed := false
 
-	// Handle CNAME if target RRset not directly found
-	if targetRRset == nil && qtype != dns.TypeCNAME {
+	for depth := 0; depth < maxCNAMEDepth; depth++ {
+		// 1. Look for terminal target RRset matching currName and qtype
+		var targetRRset *RRset
 		for i := range rrsets {
 			rs := &rrsets[i]
-			if strings.EqualFold(rs.Name, query) && rs.Type == dns.TypeCNAME {
+			if strings.EqualFold(rs.Name, currName) && rs.Type == qtype {
 				targetRRset = rs
 				break
 			}
 		}
-	}
 
-	if targetRRset == nil {
-		return Result{
-			Status: StatusBogus,
-			Reason: fmt.Sprintf("response does not contain answer matching %s %s", query, dns.TypeToString[qtype]),
-			Zone:   zone,
+		if targetRRset != nil {
+			sigs, err := SignaturesForRRset(*targetRRset, msg.Answer)
+			if err != nil || len(sigs) == 0 {
+				return Result{
+					Status: StatusBogus,
+					Reason: fmt.Sprintf("missing RRSIG for answer RRset %s %s", targetRRset.Name, dns.TypeToString[targetRRset.Type]),
+					Zone:   zone,
+				}
+			}
+			validSig, err := VerifyRRset(*targetRRset, sigs, zoneKeys, at)
+			if err != nil {
+				return Result{
+					Status: StatusBogus,
+					Reason: fmt.Sprintf("cryptographic signature verification failed: %v", err),
+					Zone:   zone,
+				}
+			}
+			if !strings.EqualFold(dns.Fqdn(validSig.SignerName), zone) {
+				return Result{
+					Status: StatusBogus,
+					Reason: fmt.Sprintf("RRSIG signer name %s does not match authoritative zone %s", validSig.SignerName, zone),
+					Zone:   zone,
+				}
+			}
+			qLabels := dns.CountLabel(currName)
+			if int(validSig.Labels) < qLabels {
+				wildcardUsed = true
+				proofRes := v.validateWildcardProof(currName, msg, zone, zoneKeys, validSig.Labels, at)
+				if proofRes.Status != NSECProofProven {
+					return Result{
+						Status: StatusBogus,
+						Reason: fmt.Sprintf("wildcard answer missing valid denial of next closer name: %s", proofRes.Reason),
+						Zone:   zone,
+					}
+				}
+			}
+			authenticatedRRsets = append(authenticatedRRsets, *targetRRset)
+			return Result{
+				Status:       StatusSecure,
+				Reason:       "answer RRset cryptographically verified to zone keys",
+				Zone:         zone,
+				ProofType:    "positive",
+				Wildcard:     wildcardUsed,
+				SecureRRsets: authenticatedRRsets,
+			}
 		}
-	}
 
-	sigs, err := SignaturesForRRset(*targetRRset, msg.Answer)
-	if err != nil {
-		return Result{Status: StatusBogus, Reason: fmt.Sprintf("locating RRSIG for RRset failed: %v", err), Zone: zone}
-	}
-	if len(sigs) == 0 {
-		return Result{
-			Status: StatusBogus,
-			Reason: fmt.Sprintf("missing RRSIG for answer RRset %s %s", targetRRset.Name, dns.TypeToString[targetRRset.Type]),
-			Zone:   zone,
+		// If qtype is CNAME, we already searched for it above and it wasn't found
+		if qtype == dns.TypeCNAME {
+			break
 		}
-	}
 
-	if err := VerifyRRset(*targetRRset, sigs, zoneKeys, at); err != nil {
-		return Result{
-			Status: StatusBogus,
-			Reason: fmt.Sprintf("cryptographic signature verification failed: %v", err),
-			Zone:   zone,
+		// 2. Look for CNAME for currName
+		var cnameRRset *RRset
+		for i := range rrsets {
+			rs := &rrsets[i]
+			if strings.EqualFold(rs.Name, currName) && rs.Type == dns.TypeCNAME {
+				cnameRRset = rs
+				break
+			}
 		}
-	}
 
-	// Check wildcard expansion (RFC 4034 Section 3.1.5)
-	// If RRSIG.Labels < label count of QNAME, answer was synthesized from a wildcard
-	qLabels := len(strings.Split(strings.TrimSuffix(query, "."), "."))
-	sig := sigs[0]
-	wildcard := false
-	if int(sig.Labels) < qLabels {
-		wildcard = true
-		// Verify wildcard denial proof in authority section
-		proofRes := v.validateWildcardProof(query, msg, zone, zoneKeys, at)
-		if proofRes.Status != NSECProofProven {
+		if cnameRRset == nil {
+			break
+		}
+
+		sigs, err := SignaturesForRRset(*cnameRRset, msg.Answer)
+		if err != nil || len(sigs) == 0 {
 			return Result{
 				Status: StatusBogus,
-				Reason: fmt.Sprintf("wildcard answer missing valid denial of next closer name: %s", proofRes.Reason),
+				Reason: fmt.Sprintf("missing RRSIG for CNAME RRset %s", cnameRRset.Name),
 				Zone:   zone,
+			}
+		}
+		validSig, err := VerifyRRset(*cnameRRset, sigs, zoneKeys, at)
+		if err != nil {
+			return Result{
+				Status: StatusBogus,
+				Reason: fmt.Sprintf("cryptographic signature verification failed for CNAME: %v", err),
+				Zone:   zone,
+			}
+		}
+		if !strings.EqualFold(dns.Fqdn(validSig.SignerName), zone) {
+			return Result{
+				Status: StatusBogus,
+				Reason: fmt.Sprintf("RRSIG signer name %s does not match authoritative zone %s", validSig.SignerName, zone),
+				Zone:   zone,
+			}
+		}
+		if int(validSig.Labels) < dns.CountLabel(currName) {
+			wildcardUsed = true
+			proofRes := v.validateWildcardProof(currName, msg, zone, zoneKeys, validSig.Labels, at)
+			if proofRes.Status != NSECProofProven {
+				return Result{
+					Status: StatusBogus,
+					Reason: fmt.Sprintf("wildcard CNAME missing valid denial of next closer name: %s", proofRes.Reason),
+					Zone:   zone,
+				}
+			}
+		}
+		authenticatedRRsets = append(authenticatedRRsets, *cnameRRset)
+
+		cnameRec, ok := cnameRRset.Records[0].(*dns.CNAME)
+		if !ok || cnameRec.Target == "" {
+			return Result{
+				Status: StatusBogus,
+				Reason: fmt.Sprintf("invalid CNAME record in RRset %s", cnameRRset.Name),
+				Zone:   zone,
+			}
+		}
+		nextTarget := dns.Fqdn(cnameRec.Target)
+		if strings.EqualFold(nextTarget, currName) {
+			return Result{
+				Status: StatusBogus,
+				Reason: fmt.Sprintf("CNAME loop detected at %s", currName),
+				Zone:   zone,
+			}
+		}
+		currName = nextTarget
+
+		// If nextTarget leaves the zone, the CNAME chain is valid up to this delegation boundary
+		if !dns.IsSubDomain(zone, currName) {
+			return Result{
+				Status:       StatusSecure,
+				Reason:       fmt.Sprintf("CNAME chain validated up to external zone boundary (%s -> %s)", query, currName),
+				Zone:         zone,
+				ProofType:    "cname_external",
+				Wildcard:     wildcardUsed,
+				SecureRRsets: authenticatedRRsets,
 			}
 		}
 	}
 
 	return Result{
-		Status:       StatusSecure,
-		Reason:       "answer RRset cryptographically verified to zone keys",
-		Zone:         zone,
-		ProofType:    "positive",
-		Wildcard:     wildcard,
-		SecureRRsets: []RRset{*targetRRset},
+		Status: StatusBogus,
+		Reason: fmt.Sprintf("response does not contain answer matching %s %s", query, dns.TypeToString[qtype]),
+		Zone:   zone,
 	}
 }
 
@@ -252,16 +347,27 @@ func (v *Validator) validateWildcardProof(
 	msg *dns.Msg,
 	zone string,
 	zoneKeys []*dns.DNSKEY,
+	sigLabels uint8,
 	at time.Time,
 ) NSECProofResult {
-	nsecRRsets, _ := extractNSECFromMessage(msg.Ns)
+	labels := dns.SplitDomainName(query)
+	if int(sigLabels) >= len(labels) {
+		return NSECProofResult{Status: NSECProofNotProven, Reason: "signature label count is not strictly less than query name labels"}
+	}
+	// Next closer name: closest encloser (last sigLabels labels) prepended with the next label from query
+	nextCloserName := dns.Fqdn(strings.Join(labels[len(labels)-int(sigLabels)-1:], "."))
+
+	nsecRRsets, nsecSigs := extractNSECFromMessage(msg.Ns)
 	if len(nsecRRsets) > 0 {
-		// NSEC interval covering query
-		for _, rs := range nsecRRsets {
+		for i, rs := range nsecRRsets {
+			// Cryptographically verify NSEC signature with zoneKeys
+			if _, err := VerifyRRset(rs, nsecSigs[i], zoneKeys, at); err != nil {
+				continue
+			}
 			if len(rs.Records) > 0 {
 				if nsec, ok := rs.Records[0].(*dns.NSEC); ok {
-					if NSECIntervalCovers(rs.Name, nsec.NextDomain, query) {
-						return NSECProofResult{Status: NSECProofProven, Reason: "NSEC covers query for wildcard proof"}
+					if NSECIntervalCovers(rs.Name, nsec.NextDomain, nextCloserName) {
+						return NSECProofResult{Status: NSECProofProven, Reason: fmt.Sprintf("authenticated NSEC covers next closer name %s for wildcard proof", nextCloserName)}
 					}
 				}
 			}
@@ -276,17 +382,17 @@ func (v *Validator) validateWildcardProof(
 			if hexErr != nil {
 				saltBytes = []byte(first.Salt)
 			}
-			qHash, err := HashNSEC3Name(query, first.Hash, first.Iterations, saltBytes)
+			ncHash, err := HashNSEC3Name(nextCloserName, first.Hash, first.Iterations, saltBytes)
 			if err == nil {
 				for _, vn := range verified {
-					if NSEC3IntervalCovers(vn.OwnerHash, vn.NextHash, qHash) {
-						return NSECProofResult{Status: NSECProofProven, Reason: "NSEC3 covers query for wildcard proof"}
+					if NSEC3IntervalCovers(vn.OwnerHash, vn.NextHash, ncHash) {
+						return NSECProofResult{Status: NSECProofProven, Reason: fmt.Sprintf("authenticated NSEC3 covers next closer name %s for wildcard proof", nextCloserName)}
 					}
 				}
 			}
 		}
 	}
-	return NSECProofResult{Status: NSECProofNotProven, Reason: "no NSEC or NSEC3 covers next closer name for wildcard expansion"}
+	return NSECProofResult{Status: NSECProofNotProven, Reason: fmt.Sprintf("no authenticated NSEC or NSEC3 covers next closer name %s for wildcard expansion", nextCloserName)}
 }
 
 // Validate validates an answer for qname and qtype, dynamically establishing trust
@@ -331,6 +437,13 @@ func (v *Validator) Validate(
 	at := v.nowFunc()
 	// Determine target authoritative zone from response signatures or SOA
 	targetZone := determineTargetZone(query, response)
+	if !dns.IsSubDomain(targetZone, query) {
+		return Result{
+			Status: StatusBogus,
+			Reason: fmt.Sprintf("target zone %s does not contain query name %s", targetZone, query),
+			Zone:   targetZone,
+		}
+	}
 
 	// Fetch anchor DNSKEYs if needed
 	anchorZone := dns.Fqdn(anchor.Zone)
@@ -482,25 +595,35 @@ func (v *Validator) Validate(
 }
 
 func determineTargetZone(qname string, msg *dns.Msg) string {
+	query := dns.Fqdn(qname)
 	if msg == nil {
-		return getParentDomain(qname)
+		return getParentDomain(query)
 	}
-	// Check answer RRSIG
+	// Check answer RRSIG - must be an ancestor of or equal to query name (RFC 4035 §5.3.1)
 	for _, rr := range msg.Answer {
 		if sig, ok := rr.(*dns.RRSIG); ok && sig.SignerName != "" {
-			return dns.Fqdn(sig.SignerName)
+			signer := dns.Fqdn(sig.SignerName)
+			if dns.IsSubDomain(signer, query) {
+				return signer
+			}
 		}
 	}
-	// Check authority RRSIG or SOA
+	// Check authority RRSIG or SOA - must be an ancestor of or equal to query name
 	for _, rr := range msg.Ns {
 		if sig, ok := rr.(*dns.RRSIG); ok && sig.SignerName != "" {
-			return dns.Fqdn(sig.SignerName)
+			signer := dns.Fqdn(sig.SignerName)
+			if dns.IsSubDomain(signer, query) {
+				return signer
+			}
 		}
 		if soa, ok := rr.(*dns.SOA); ok && soa.Hdr.Name != "" {
-			return dns.Fqdn(soa.Hdr.Name)
+			soaZone := dns.Fqdn(soa.Hdr.Name)
+			if dns.IsSubDomain(soaZone, query) {
+				return soaZone
+			}
 		}
 	}
-	return getParentDomain(qname)
+	return getParentDomain(query)
 }
 
 func extractNSECFromMessage(rrs []dns.RR) ([]RRset, [][]*dns.RRSIG) {

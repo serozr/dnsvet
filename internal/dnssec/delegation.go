@@ -75,7 +75,7 @@ func ValidateDelegationDS(
 		}
 	}
 
-	if err := VerifyRRset(dsRRset, signatures, usableParentKeys, at); err != nil {
+	if _, err := VerifyRRset(dsRRset, signatures, usableParentKeys, at); err != nil {
 		return nil, fmt.Errorf("parent DS RRset signature verification failed: %w", err)
 	}
 

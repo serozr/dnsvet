@@ -143,7 +143,7 @@ func VerifyNSEC3RRsets(
 		ownerHash := strings.ToLower(labels[0])
 		nextHash := strings.ToLower(nsec3.NextDomain)
 
-		if err := VerifyRRset(rrset, signatures[i], zoneKeys, at); err != nil {
+		if _, err := VerifyRRset(rrset, signatures[i], zoneKeys, at); err != nil {
 			return nil, fmt.Errorf("NSEC3 RRset %d signature verification failed: %w", i, err)
 		}
 

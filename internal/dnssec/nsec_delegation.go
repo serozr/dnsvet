@@ -124,7 +124,7 @@ func ValidateInsecureDelegationNSEC(
 		}
 	}
 
-	if err := VerifyRRset(rrset, signatures, parentKeys, at); err != nil {
+	if _, err := VerifyRRset(rrset, signatures, parentKeys, at); err != nil {
 		return invalid(fmt.Sprintf("NSEC RRset signature validation failed: %v", err))
 	}
 	return NSECProofResult{

@@ -93,7 +93,7 @@ func ValidateNSECNXDOMAINProof(
 		}
 
 		// Verify signature with authenticated zone keys
-		if err := VerifyRRset(rrset, signatures[i], zoneKeys, at); err != nil {
+		if _, err := VerifyRRset(rrset, signatures[i], zoneKeys, at); err != nil {
 			return invalid(fmt.Sprintf("NSEC RRset %d signature verification failed: %v", i, err))
 		}
 

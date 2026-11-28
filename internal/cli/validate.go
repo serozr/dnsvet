@@ -119,8 +119,12 @@ func RunValidate(args []string, stdout, stderr io.Writer) int {
 			Elapsed:       elapsed.String(),
 			ElapsedMS:     float64(elapsed) / float64(time.Millisecond),
 		}
-		for _, ans := range resp.Answer {
-			out.Answers = append(out.Answers, FormatAnswer(ans))
+		if result.Status == dnssec.StatusSecure {
+			for _, rs := range result.SecureRRsets {
+				for _, rec := range rs.Records {
+					out.Answers = append(out.Answers, FormatAnswer(rec))
+				}
+			}
 		}
 		encoder := json.NewEncoder(stdout)
 		encoder.SetIndent("", "  ")
@@ -142,6 +146,14 @@ func RunValidate(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "Wildcard Synthesis: yes\n")
 		}
 		fmt.Fprintf(stdout, "Elapsed: %s\n", elapsed.Round(time.Microsecond))
+		if result.Status == dnssec.StatusSecure && len(result.SecureRRsets) > 0 {
+			fmt.Fprintf(stdout, "Validated Answers:\n")
+			for _, rs := range result.SecureRRsets {
+				for _, rec := range rs.Records {
+					fmt.Fprintf(stdout, "  %s\n", FormatAnswer(rec))
+				}
+			}
+		}
 	}
 
 	switch result.Status {

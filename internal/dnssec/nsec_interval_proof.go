@@ -81,7 +81,7 @@ func ValidateNSECIntervalProof(
 		}
 	}
 
-	if err := VerifyRRset(rrset, signatures, zoneKeys, at); err != nil {
+	if _, err := VerifyRRset(rrset, signatures, zoneKeys, at); err != nil {
 		return invalid(fmt.Sprintf("NSEC RRset signature validation failed: %v", err))
 	}
 	// An NSEC at a delegation point cannot, by itself, prove non-existence

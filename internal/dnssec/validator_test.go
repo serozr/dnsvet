@@ -399,3 +399,197 @@ func TestValidatorDynamicMismatchedDSDigestIsBogus(t *testing.T) {
 		t.Fatalf("expected StatusBogus on mismatched DS digest, got %s, reason=%s", res.Status, res.Reason)
 	}
 }
+
+func TestValidatorRejectsAttackerZoneCrossSigning(t *testing.T) {
+	at := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+	// Trust anchor: test.
+	testKey, testSigner := makeSigningKey(t, "test.")
+	anchor := TrustAnchor{Zone: "test.", DNSKEY: testKey}
+
+	testDNSKEYMsg := new(dns.Msg)
+	testDNSKEYMsg.SetQuestion("test.", dns.TypeDNSKEY)
+	testKeySet := RRset{Name: "test.", Class: dns.ClassINET, Type: dns.TypeDNSKEY, Records: []dns.RR{testKey}}
+	testKeySig := signTestRRset(t, testKeySet, testKey, testSigner, at)
+	testDNSKEYMsg.Answer = []dns.RR{testKey, testKeySig}
+
+	// Attacker zone: attacker.test. (properly delegated under test.)
+	attackerZone := "attacker.test."
+	attackerKey, attackerSigner := makeSigningKey(t, attackerZone)
+
+	dsMsg := new(dns.Msg)
+	dsMsg.SetQuestion(attackerZone, dns.TypeDS)
+	dsRR := attackerKey.ToDS(dns.SHA256)
+	dsSet := RRset{Name: attackerZone, Class: dns.ClassINET, Type: dns.TypeDS, Records: []dns.RR{dsRR}}
+	dsSig := signTestRRset(t, dsSet, testKey, testSigner, at)
+	dsMsg.Answer = []dns.RR{dsRR, dsSig}
+
+	attackerDNSKEYMsg := new(dns.Msg)
+	attackerDNSKEYMsg.SetQuestion(attackerZone, dns.TypeDNSKEY)
+	attackerKeySet := RRset{Name: attackerZone, Class: dns.ClassINET, Type: dns.TypeDNSKEY, Records: []dns.RR{attackerKey}}
+	attackerKeySig := signTestRRset(t, attackerKeySet, attackerKey, attackerSigner, at)
+	attackerDNSKEYMsg.Answer = []dns.RR{attackerKey, attackerKeySig}
+
+	resolver := &mockResolver{
+		responses: map[string]*dns.Msg{
+			"test.:DNSKEY":          testDNSKEYMsg,
+			"attacker.test.:DS":     dsMsg,
+			"attacker.test.:DNSKEY": attackerDNSKEYMsg,
+		},
+	}
+
+	v := NewValidator([]TrustAnchor{anchor}, resolver)
+	v.SetTime(at)
+
+	// Suffix confusion: fakeattacker.test. is NOT inside attacker.test.
+	victimQName := "fakeattacker.test."
+	victimA := &dns.A{
+		Hdr: dns.RR_Header{Name: victimQName, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 3600},
+		A:   net.ParseIP("192.0.2.66"),
+	}
+	victimSet := RRset{Name: victimQName, Class: dns.ClassINET, Type: dns.TypeA, Records: []dns.RR{victimA}}
+	// Attacker signs fakeattacker.test. using attackerKey
+	attackerSig := signTestRRset(t, victimSet, attackerKey, attackerSigner, at)
+
+	response := new(dns.Msg)
+	response.SetQuestion(victimQName, dns.TypeA)
+	response.Answer = []dns.RR{victimA, attackerSig}
+
+	// 1. Direct validation with ValidateResponseWithKeys should reject zone mismatch
+	resDirect := v.ValidateResponseWithKeys(victimQName, dns.TypeA, response, attackerZone, []*dns.DNSKEY{attackerKey})
+	t.Logf("resDirect: status=%s, reason=%s", resDirect.Status, resDirect.Reason)
+	if resDirect.Status == StatusSecure {
+		t.Fatalf("ValidateResponseWithKeys allowed attacker.test. to validate www.victim.test. as Secure!")
+	}
+
+	// 2. Full chain walk with Validate should reject cross-signing
+	res := v.Validate(context.Background(), victimQName, dns.TypeA, response)
+	t.Logf("res: status=%s, reason=%s", res.Status, res.Reason)
+	if res.Status == StatusSecure {
+		t.Fatalf("Validate returned StatusSecure for attacker zone signing unrelated victim domain!")
+	}
+}
+
+func TestValidatorCNAMEChainSuccess(t *testing.T) {
+	at := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	const zone = "example.test."
+	key, signer := makeSigningKey(t, zone)
+
+	v := NewValidator(nil, nil)
+	v.SetTime(at)
+
+	aliasQName := "alias.example.test."
+	targetQName := "target.example.test."
+
+	cnameRec := &dns.CNAME{
+		Hdr:    dns.RR_Header{Name: aliasQName, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 3600},
+		Target: targetQName,
+	}
+	cnameSet := RRset{Name: aliasQName, Class: dns.ClassINET, Type: dns.TypeCNAME, Records: []dns.RR{cnameRec}}
+	cnameSig := signTestRRset(t, cnameSet, key, signer, at)
+
+	targetA := &dns.A{
+		Hdr: dns.RR_Header{Name: targetQName, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 3600},
+		A:   net.ParseIP("192.0.2.42"),
+	}
+	targetSet := RRset{Name: targetQName, Class: dns.ClassINET, Type: dns.TypeA, Records: []dns.RR{targetA}}
+	targetSig := signTestRRset(t, targetSet, key, signer, at)
+
+	msg := new(dns.Msg)
+	msg.SetQuestion(aliasQName, dns.TypeA)
+	msg.Answer = []dns.RR{cnameRec, cnameSig, targetA, targetSig}
+
+	res := v.ValidateResponseWithKeys(aliasQName, dns.TypeA, msg, zone, []*dns.DNSKEY{key})
+	if res.Status != StatusSecure {
+		t.Fatalf("expected StatusSecure for valid in-zone CNAME chain, got %s, reason: %s", res.Status, res.Reason)
+	}
+	if len(res.SecureRRsets) != 2 {
+		t.Fatalf("expected 2 secure RRsets in CNAME chain, got %d", len(res.SecureRRsets))
+	}
+}
+
+func TestValidatorCNAMEExternalBoundary(t *testing.T) {
+	at := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	const zone = "example.test."
+	key, signer := makeSigningKey(t, zone)
+
+	v := NewValidator(nil, nil)
+	v.SetTime(at)
+
+	aliasQName := "alias.example.test."
+	externalTarget := "target.other.test."
+
+	cnameRec := &dns.CNAME{
+		Hdr:    dns.RR_Header{Name: aliasQName, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 3600},
+		Target: externalTarget,
+	}
+	cnameSet := RRset{Name: aliasQName, Class: dns.ClassINET, Type: dns.TypeCNAME, Records: []dns.RR{cnameRec}}
+	cnameSig := signTestRRset(t, cnameSet, key, signer, at)
+
+	msg := new(dns.Msg)
+	msg.SetQuestion(aliasQName, dns.TypeA)
+	msg.Answer = []dns.RR{cnameRec, cnameSig}
+
+	res := v.ValidateResponseWithKeys(aliasQName, dns.TypeA, msg, zone, []*dns.DNSKEY{key})
+	if res.Status != StatusSecure || res.ProofType != "cname_external" {
+		t.Fatalf("expected StatusSecure cname_external, got status=%s, proof=%s, reason=%s", res.Status, res.ProofType, res.Reason)
+	}
+	if len(res.SecureRRsets) != 1 {
+		t.Fatalf("expected 1 secure RRset, got %d", len(res.SecureRRsets))
+	}
+}
+
+func TestValidatorWildcardNextCloserDenialWithSignedNSEC(t *testing.T) {
+	at := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	const zone = "example.test."
+	key, signer := makeSigningKey(t, zone)
+
+	v := NewValidator(nil, nil)
+	v.SetTime(at)
+
+	query := "sub.example.test."
+	// Authoritative zone contains wildcard *.example.test.
+	wildcardOwner := "*.example.test."
+	wildcardA := &dns.A{
+		Hdr: dns.RR_Header{Name: wildcardOwner, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 3600},
+		A:   net.ParseIP("192.0.2.100"),
+	}
+	wildcardSet := RRset{Name: wildcardOwner, Class: dns.ClassINET, Type: dns.TypeA, Records: []dns.RR{wildcardA}}
+	sig := signTestRRset(t, wildcardSet, key, signer, at)
+	// Synthesized answer has QNAME in header, but RRSIG.Labels remains 2
+	aRec := &dns.A{
+		Hdr: dns.RR_Header{Name: query, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 3600},
+		A:   net.ParseIP("192.0.2.100"),
+	}
+	sig.Hdr.Name = query
+
+	// NSEC covering next closer name "sub.example.test." (interval "a.example.test." -> "z.example.test.")
+	nsecRec := &dns.NSEC{
+		Hdr:        dns.RR_Header{Name: "a.example.test.", Rrtype: dns.TypeNSEC, Class: dns.ClassINET, Ttl: 3600},
+		NextDomain: "z.example.test.",
+		TypeBitMap: []uint16{dns.TypeA, dns.TypeRRSIG, dns.TypeNSEC},
+	}
+	nsecSet := RRset{Name: "a.example.test.", Class: dns.ClassINET, Type: dns.TypeNSEC, Records: []dns.RR{nsecRec}}
+	nsecSig := signTestRRset(t, nsecSet, key, signer, at)
+
+	msg := new(dns.Msg)
+	msg.SetQuestion(query, dns.TypeA)
+	msg.Answer = []dns.RR{aRec, sig}
+	msg.Ns = []dns.RR{nsecRec, nsecSig}
+
+	res := v.ValidateResponseWithKeys(query, dns.TypeA, msg, zone, []*dns.DNSKEY{key})
+	if res.Status != StatusSecure || !res.Wildcard {
+		t.Fatalf("expected StatusSecure with Wildcard=true, got status=%s, wildcard=%v, reason=%s", res.Status, res.Wildcard, res.Reason)
+	}
+
+	// Negative case: NSEC is unsigned / missing signature -> must be Bogus
+	msgNoSig := new(dns.Msg)
+	msgNoSig.SetQuestion(query, dns.TypeA)
+	msgNoSig.Answer = []dns.RR{aRec, sig}
+	msgNoSig.Ns = []dns.RR{nsecRec}
+
+	resNoSig := v.ValidateResponseWithKeys(query, dns.TypeA, msgNoSig, zone, []*dns.DNSKEY{key})
+	if resNoSig.Status != StatusBogus {
+		t.Fatalf("expected StatusBogus for wildcard with unsigned NSEC, got %s", resNoSig.Status)
+	}
+}

@@ -86,7 +86,7 @@ func ValidateChildDNSKEYSet(
 		return nil, ErrNoDSMatchedDNSKEY
 	}
 
-	if err := VerifyRRset(rrset, signatures, authenticatedSigners, at); err != nil {
+	if _, err := VerifyRRset(rrset, signatures, authenticatedSigners, at); err != nil {
 		return nil, fmt.Errorf("child DNSKEY RRset signature verification failed: %w", err)
 	}
 	return keys, nil
